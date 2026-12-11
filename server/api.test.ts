@@ -82,22 +82,6 @@ test('the booker is never taken from the request', async () => {
   assert.deepEqual(list, [])
 })
 
-test('the list holds the bookings not finished by `from`, in order of arrival', async () => {
-  const { camille, louis } = await setup()
-  const book = (who: typeof camille, title: string, start_date: string, end_date: string) =>
-    who.request('POST', '/api/bookings', { title, start_date, end_date, status: 'PENDING' })
-  await book(camille, 'Été', '2026-07-01', '2026-07-14')
-  await book(louis, 'Finie', '2026-05-01', '2026-05-09')
-  await book(louis, 'En cours', '2026-05-08', '2026-05-12')
-  await book(camille, 'Arrivée ce jour', '2026-05-10', '2026-05-11')
-
-  const list = (await (await louis.request('GET', '/api/bookings?from=2026-05-10')).json()) as { title: string }[]
-  assert.deepEqual(
-    list.map((b) => b.title),
-    ['En cours', 'Arrivée ce jour', 'Été'],
-  )
-})
-
 test('the list needs a `from` day', async () => {
   const { camille } = await setup()
   for (const query of ['', '?from=', '?from=2026-02-30', '?from=2026-05-10T00:00:00Z']) {
@@ -155,13 +139,29 @@ test('editing a booking that does not exist is a 404', async () => {
   assert.equal(res.status, 404)
 })
 
-test('an empty edit changes nothing', async () => {
-  const { camille } = await setup()
+// The rules themselves are `bookings.test.ts`'s; these are how a refusal reaches the SPA.
+test('a refused booking comes back with a French reason the SPA shows', async () => {
+  const { camille, louis } = await setup()
   const noel = await booked(camille)
 
-  const res = await camille.request('PATCH', `/api/bookings/${noel.id}`, {})
-  assert.equal(res.status, 200)
-  assert.deepEqual(await res.json(), noel)
+  const cases: [object, number, string][] = [
+    [{ ...NOEL, title: '  ' }, 400, 'La réservation doit avoir un titre.'],
+    [{ ...NOEL, start_date: '2027-01-05', end_date: '2027-01-04' }, 400, "La date de départ doit être le jour d'arrivée ou après."],
+    [
+      { ...NOEL, start_date: '2026-12-26', end_date: '2026-12-30', status: 'PENDING' },
+      409,
+      'Ces dates chevauchent la réservation « Noël » du 24 décembre 2026 au 27 décembre 2026.',
+    ],
+  ]
+  for (const [body, status, error] of cases) {
+    const res = await louis.request('POST', '/api/bookings', body)
+    assert.equal(res.status, status, JSON.stringify(body))
+    assert.deepEqual(await res.json(), { error })
+  }
+
+  const edit = await camille.request('PATCH', `/api/bookings/${noel.id}`, { end_date: '2026-12-20' })
+  assert.equal(edit.status, 400)
+  assert.deepEqual(await listed(louis, noel.id), noel)
 })
 
 test("any member changes a booking's status, and nothing else", async () => {

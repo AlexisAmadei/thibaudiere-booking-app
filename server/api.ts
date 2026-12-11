@@ -1,10 +1,11 @@
-import { asc, eq, gte, sql } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import { Hono, type Context } from 'hono'
 import { csrf } from 'hono/csrf'
 import { defaultAppUrl, type Auth } from './auth.ts'
+import { createBookings, type BookingDraft, type Refusal } from './bookings.ts'
 import type { Db } from './db/index.ts'
-import { BOOKING_STATUSES, bookings, user } from './db/schema.ts'
-import { bookingNotificationEmail, sendEmail as sendEmailViaResend, type SendEmail } from './email.ts'
+import { BOOKING_STATUSES, user } from './db/schema.ts'
+import { bookingNotificationEmail, formatDay, sendEmail as sendEmailViaResend, type SendEmail } from './email.ts'
 
 type ApiOptions = {
   // Where the booking notification's button points. Defaults as in `createAuth`.
@@ -17,29 +18,16 @@ type ApiOptions = {
 type Member = { id: string; name: string; email: string }
 type Env = { Variables: { member: Member } }
 
-// A booking as the API returns it: the columns under their Supabase names, which the SPA
-// already reads, and the booker's display name joined in. A booker who has not chosen a
-// display name yet is shown by the part of their email before the `@`, as BookingCard did
-// under Supabase; the address itself never leaves the server. Null once the booker is deleted.
-const BOOKING_COLUMNS = {
-  id: bookings.id,
-  title: bookings.title,
-  start_date: bookings.startDate,
-  end_date: bookings.endDate,
-  status: bookings.status,
-  created_at: bookings.createdAt,
-  booker: bookings.booker,
-  booker_name: sql<string | null>`coalesce(nullif(${user.name}, ''), substr(${user.email}, 1, instr(${user.email}, '@') - 1))`,
-}
-
 // The bookings and member API. Authorization lived in Supabase's RLS policies; the database
-// no longer enforces anything, so each route carries its rule (ADR 0001).
+// no longer enforces anything (ADR 0001). The booking rules, authorization included, live in
+// `bookings.ts`; these routes check the request's shape and turn results into HTTP.
 export function createApi(
   db: Db,
   auth: Auth,
   { appUrl = defaultAppUrl(), adminEmail = process.env.ADMIN_EMAIL, sendEmail = sendEmailViaResend }: ApiOptions = {},
 ) {
   const api = new Hono<Env>()
+  const bookings = createBookings(db)
 
   // `/bookings/*` matches `/bookings` itself too.
   for (const path of ['/bookings/*', '/me']) {
@@ -55,62 +43,42 @@ export function createApi(
     })
   }
 
-  const selectBookings = () => db.select(BOOKING_COLUMNS).from(bookings).leftJoin(user, eq(bookings.booker, user.id))
-  const bookingById = (id: number) => selectBookings().where(eq(bookings.id, id)).get()
-
-  // Bookings that have not finished by `from`, so stays in progress are included. `from` is
-  // the browser's today: the server's could be a day off.
+  // Bookings that have not finished by `from`. `from` is the browser's today: the server's
+  // could be a day off.
   api.get('/bookings', (c) => {
     const from = c.req.query('from')
     if (!isCivilDate(from)) return c.json({ error: 'Paramètre invalide : from (AAAA-MM-JJ attendu).' }, 400)
-    return c.json(selectBookings().where(gte(bookings.endDate, from)).orderBy(asc(bookings.startDate)).all())
+    return c.json(bookings.list(from))
   })
 
   // The booker is the signed-in member, never the request's (RLS: `booker = auth.uid()`).
   api.post('/bookings', async (c) => {
     const read = readFields(await jsonObject(c), ALL_FIELDS, { partial: false })
     if ('error' in read) return c.json({ error: read.error }, 400)
-    const { id } = db
-      .insert(bookings)
-      .values({ ...toColumns(read.fields), booker: c.get('member').id })
-      .returning({ id: bookings.id })
-      .get()
-    const booking = bookingById(id)
+    const result = bookings.create(c.get('member').id, read.fields as BookingDraft)
+    if (!result.ok) return refused(c, result)
     // Deliberately not awaited: the booking is made whatever happens to the email.
-    void notifyAdmin(read.fields as BookingFields).catch((error) => console.error('Booking notification not sent:', error))
-    return c.json(booking, 201)
+    // A created booking always has its title and dates, so it is the draft as stored.
+    void notifyAdmin(result.booking as BookingDraft).catch((error) => console.error('Booking notification not sent:', error))
+    return c.json(result.booking, 201)
   })
 
-  // Booker only, and `booker` itself cannot change (RLS: `booker = auth.uid()` in both
-  // USING and WITH CHECK). A booking whose booker was deleted can no longer be edited.
   api.patch('/bookings/:id{[0-9]+}', async (c) => {
-    const id = Number(c.req.param('id'))
-    const booking = bookingById(id)
-    if (!booking) return c.json({ error: 'Réservation introuvable.' }, 404)
-    if (booking.booker !== c.get('member').id) {
-      return c.json({ error: 'Seul le membre qui a fait la réservation peut la modifier.' }, 403)
-    }
     const read = readFields(await jsonObject(c), ALL_FIELDS, { partial: true })
     if ('error' in read) return c.json({ error: read.error }, 400)
-    if (Object.keys(read.fields).length) db.update(bookings).set(toColumns(read.fields)).where(eq(bookings.id, id)).run()
-    return c.json(bookingById(id))
+    const result = bookings.edit(c.get('member').id, Number(c.req.param('id')), read.fields)
+    return result.ok ? c.json(result.booking) : refused(c, result)
   })
 
-  // Any member, touching nothing but `status`: what the `set_booking_status` definer RPC did,
-  // since RLS couldn't scope a policy to one column.
   api.post('/bookings/:id{[0-9]+}/status', async (c) => {
-    const id = Number(c.req.param('id'))
-    if (!bookingById(id)) return c.json({ error: 'Réservation introuvable.' }, 404)
     const read = readFields(await jsonObject(c), ['status'], { partial: false })
     if ('error' in read) return c.json({ error: read.error }, 400)
-    db.update(bookings).set({ status: read.fields.status }).where(eq(bookings.id, id)).run()
-    return c.json(bookingById(id))
+    const result = bookings.setStatus(Number(c.req.param('id')), read.fields.status!)
+    return result.ok ? c.json(result.booking) : refused(c, result)
   })
 
-  // Any member, as the `USING (true)` policy allowed; restricting it is #20, out of scope for
-  // the migration. Like Supabase, deleting a booking that is already gone succeeds.
   api.delete('/bookings/:id{[0-9]+}', (c) => {
-    db.delete(bookings).where(eq(bookings.id, Number(c.req.param('id')))).run()
+    bookings.remove(Number(c.req.param('id')))
     return c.body(null, 204)
   })
 
@@ -131,7 +99,7 @@ export function createApi(
     return c.json(memberById(id))
   })
 
-  async function notifyAdmin(booking: BookingFields) {
+  async function notifyAdmin(booking: BookingDraft) {
     if (!adminEmail) throw new Error('ADMIN_EMAIL is not set')
     await sendEmail({ to: adminEmail, ...bookingNotificationEmail(booking, appUrl) })
   }
@@ -139,29 +107,46 @@ export function createApi(
   return api
 }
 
-type BookingFields = { title: string; start_date: string; end_date: string; status: (typeof BOOKING_STATUSES)[number] }
+// A refused booking change as the HTTP status and French message the SPA shows.
+function refused(c: Context, refusal: Refusal) {
+  switch (refusal.reason) {
+    case 'not-found':
+      return c.json({ error: 'Réservation introuvable.' }, 404)
+    case 'forbidden':
+      return c.json({ error: 'Seul le membre qui a fait la réservation peut la modifier.' }, 403)
+    case 'empty-title':
+      return c.json({ error: 'La réservation doit avoir un titre.' }, 400)
+    case 'inverted-range':
+      return c.json({ error: "La date de départ doit être le jour d'arrivée ou après." }, 400)
+    case 'conflict': {
+      const { title, start_date, end_date } = refusal.conflict
+      const days = (day: string | null) => (day ? formatDay(day, { weekday: false }) : '?')
+      return c.json({ error: `Ces dates chevauchent la réservation « ${title ?? ''} » du ${days(start_date)} au ${days(end_date)}.` }, 409)
+    }
+  }
+}
 
-const FIELD_CHECKS: { [K in keyof BookingFields]: (value: unknown) => value is BookingFields[K] } = {
+const FIELD_CHECKS: { [K in keyof BookingDraft]: (value: unknown) => value is BookingDraft[K] } = {
   title: (value) => typeof value === 'string',
   start_date: isCivilDate,
   end_date: isCivilDate,
-  status: (value): value is BookingFields['status'] => BOOKING_STATUSES.includes(value as BookingFields['status']),
+  status: (value): value is BookingDraft['status'] => BOOKING_STATUSES.includes(value as BookingDraft['status']),
 }
 
-const ALL_FIELDS = Object.keys(FIELD_CHECKS) as (keyof BookingFields)[]
+const ALL_FIELDS = Object.keys(FIELD_CHECKS) as (keyof BookingDraft)[]
 
 // The fields named by `keys` in a request body, all of them unless `partial`. Any other key,
 // `booker` included, is refused rather than ignored.
 function readFields(
   body: Record<string, unknown> | undefined,
-  keys: (keyof BookingFields)[],
+  keys: (keyof BookingDraft)[],
   { partial }: { partial: boolean },
-): { fields: Partial<BookingFields> } | { error: string } {
+): { fields: Partial<BookingDraft> } | { error: string } {
   if (!body) return { error: 'Requête invalide : objet JSON attendu.' }
   for (const key of Object.keys(body)) {
-    if (!keys.includes(key as keyof BookingFields)) return { error: `Champ non modifiable : ${key}.` }
+    if (!keys.includes(key as keyof BookingDraft)) return { error: `Champ non modifiable : ${key}.` }
   }
-  const fields: Partial<BookingFields> = {}
+  const fields: Partial<BookingDraft> = {}
   for (const key of keys) {
     const value = body[key]
     if (value === undefined) {
@@ -181,7 +166,7 @@ async function jsonObject(c: Context): Promise<Record<string, unknown> | undefin
   return typeof body === 'object' && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>) : undefined
 }
 
-function toColumns(fields: Partial<BookingFields>) {
+function toColumns(fields: Partial<BookingDraft>) {
   return { title: fields.title, startDate: fields.start_date, endDate: fields.end_date, status: fields.status }
 }
 
