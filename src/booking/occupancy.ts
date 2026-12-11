@@ -37,7 +37,7 @@ export function todayKey(): DayKey {
 }
 
 /** Civil date of a stored booking column, which is written at UTC midnight. */
-function storedDayKey(value: string): DayKey {
+export function storedDayKey(value: string): DayKey {
   const match = CIVIL_DATE.exec(value);
   if (match) return match[0];
 

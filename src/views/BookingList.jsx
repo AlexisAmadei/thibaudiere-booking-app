@@ -1,8 +1,9 @@
-import { Flex, Heading, Text } from '@chakra-ui/react'
+import { Button, Flex, Heading, Text } from '@chakra-ui/react'
 import { Calendar } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import BookingCard from '../components/BookingCard'
 import BookingFilters from '../components/BookingFilters'
+import { bookersOf, filterBookings, isFiltered, NO_FILTER } from '../booking/filter'
 import WeeklyForecast from '../components/WeeklyForecast'
 import { toaster } from '../components/ui/toaster'
 import { useBooking } from '../contexts/BookingContext'
@@ -10,14 +11,25 @@ import { deleteBooking, setBookingStatus } from '../api/booking'
 
 export default function BookingList({ bookingList, isMobile = true, onBookingDeleted }) {
   const [sortOrder, setSortOrder] = useState('asc') // 'asc' or 'desc'
+  const [chosenFilter, setFilter] = useState(NO_FILTER)
   const [deletingId, setDeletingId] = useState(null)
   const [refreshDisabled, setRefreshDisabled] = useState(false)
   const { error, loading } = useBooking()
   const { refetch } = useBooking()
 
+  const bookers = useMemo(() => bookersOf(bookingList ?? []), [bookingList])
+  // A booker whose last listed booking went away can no longer be picked: drop them
+  // rather than leave a hidden criterion that empties the list.
+  const filter = useMemo(
+    () => chosenFilter.booker && !bookers.some((b) => b.id === chosenFilter.booker)
+      ? { ...chosenFilter, booker: '' }
+      : chosenFilter,
+    [chosenFilter, bookers],
+  )
+
   const sortedBookings = useMemo(() => {
     if (!bookingList) return []
-    const result = [...bookingList]
+    const result = filterBookings(bookingList, filter)
 
     result.sort((a, b) => {
       const dateA = new Date(a.start_date).getTime()
@@ -26,7 +38,7 @@ export default function BookingList({ bookingList, isMobile = true, onBookingDel
     })
 
     return result
-  }, [bookingList, sortOrder])
+  }, [bookingList, sortOrder, filter])
 
   const handleDeleteBooking = async (bookingId, bookerName) => {
     setDeletingId(bookingId)
@@ -141,6 +153,9 @@ export default function BookingList({ bookingList, isMobile = true, onBookingDel
           setSortOrder={setSortOrder}
           handleRefetch={handleRefetch}
           refreshDisabled={refreshDisabled}
+          filter={filter}
+          setFilter={setFilter}
+          bookers={bookers}
         />
 
         <WeeklyForecast />
@@ -160,6 +175,21 @@ export default function BookingList({ bookingList, isMobile = true, onBookingDel
             Aucune réservation trouvée 🙁
           </Heading>
           <Text color={'red'} fontStyle="italic" fontSize={'sm'}>{error}</Text>
+        </Flex>
+      )}
+
+      {isFiltered(filter) && bookingList.length > 0 && (
+        <Flex direction={'column'} alignItems="center" gap={2}>
+          <Text fontSize={'sm'} color="fg.muted">
+            {sortedBookings.length === 0
+              ? 'Aucune réservation ne correspond à ces filtres.'
+              : `${sortedBookings.length} réservation${sortedBookings.length > 1 ? 's' : ''} sur ${bookingList.length}`}
+          </Text>
+          {sortedBookings.length === 0 && (
+            <Button size="xs" variant="outline" onClick={() => setFilter(NO_FILTER)}>
+              Tout afficher
+            </Button>
+          )}
         </Flex>
       )}
 
