@@ -12,6 +12,8 @@ differ, the French surface wording is given.
 **Booking**:
 A named hold on the house covering a continuous run of calendar days. Displayed as
 *réservation*.
+Two bookings never share a calendar day, whatever their status: the server refuses a
+booking whose days are already held.
 _Avoid_: reservation, event, entry, stay
 
 **Status**:
@@ -42,6 +44,8 @@ _Avoid_: user, owner, guest, author
 Which booking, if any, sits on each calendar day. Where a provisional and a firm
 booking overlap on a day, occupancy reports the firm one, so a provisional hold can
 never mask a firm one.
+That precedence only matters for overlaps recorded before the server started refusing
+them; no new booking can create one.
 _Avoid_: availability, unavailable dates, calendar, schedule
 
 **Calendar day**:

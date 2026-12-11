@@ -114,11 +114,12 @@ export function bookingNotificationEmail(
   }
 }
 
-// A civil date (`YYYY-MM-DD`) in French, e.g. "jeudi 24 décembre 2026". Read at UTC midnight
-// and formatted in UTC, so the server's timezone cannot shift the day.
-function formatDay(day: string) {
+// A civil date (`YYYY-MM-DD`) in French, e.g. "jeudi 24 décembre 2026", or "24 décembre 2026"
+// without the weekday. Read at UTC midnight and formatted in UTC, so the server's timezone
+// cannot shift the day.
+export function formatDay(day: string, { weekday = true }: { weekday?: boolean } = {}) {
   return new Date(`${day}T00:00:00Z`).toLocaleDateString('fr-FR', {
-    weekday: 'long',
+    ...(weekday ? { weekday: 'long' } : {}),
     year: 'numeric',
     month: 'long',
     day: 'numeric',

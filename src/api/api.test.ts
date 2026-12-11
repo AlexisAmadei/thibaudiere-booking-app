@@ -48,8 +48,10 @@ function day(offset: number) {
 test('the list holds every member’s unfinished bookings, from today, with the booker’s name', async (t) => {
   const { camille, louis } = await setup()
   as(t, camille)
+  // Two bookings never share a day, so the one ending yesterday and the one ending today
+  // cannot both be in progress; `server/bookings.test.ts` covers a stay in progress.
   await createBooking({ title: 'Finie hier', start_date: day(-5), end_date: day(-1), status: 'CONFIRMED' })
-  await createBooking({ title: 'Départ ce jour', start_date: day(-3), end_date: day(0), status: 'CONFIRMED' })
+  await createBooking({ title: 'Départ ce jour', start_date: day(0), end_date: day(0), status: 'CONFIRMED' })
   as(t, louis)
   await createBooking({ title: 'Plus tard', start_date: day(10), end_date: day(12), status: 'PENDING' })
 
